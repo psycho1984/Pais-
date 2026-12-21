@@ -1,0 +1,104 @@
+name: CHANCE alternative source collector
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/chance-collect.yml'
+  schedule:
+    - cron: '20 9,11,13,15,17,19,21 * * 0-4'
+      timezone: 'Asia/Jerusalem'
+    - cron: '20 10,12,14 * * 5'
+      timezone: 'Asia/Jerusalem'
+    - cron: '50 21,23 * * 6'
+      timezone: 'Asia/Jerusalem'
+permissions:
+  contents: write
+concurrency:
+  group: chance-alternative-collector
+  cancel-in-progress: false
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+      - name: Collect public results and validate against existing records
+        run: |
+          python3 - <<'PY'
+          import json, os, re, urllib.request
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from datetime import datetime, timedelta, timezone
+          from zoneinfo import ZoneInfo
+          URL='https://chancestats.co.il/'
+          TZ=ZoneInfo('Asia/Jerusalem')
+          RANKS='7 8 9 10 J Q K A'.split()
+          class Page(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=True); self.parts=[]; self.skip=0
+              def handle_starttag(self,t,a):
+                  if t in ('script','style'): self.skip+=1
+                  if t=='img' and not self.skip:
+                      alt=dict(a).get('alt','')
+                      if alt: self.parts.append(alt)
+              def handle_endtag(self,t):
+                  if t in ('script','style') and self.skip: self.skip-=1
+              def handle_data(self,d):
+                  if not self.skip: self.parts.append(d)
+          def parse(raw):
+              p=Page();p.feed(raw)
+              plain=re.sub(r'\s+',' ',' '.join(p.parts).replace('\u200f','').replace('\u200e',''))
+              rank=r'(10|[789JQKA])'
+              pattern=r'מספר\s+(5\d{4})\s+מתאריך\s+(\d{2}\.\d{2}\.\d{4})\s+(\d{2}:\d{2}):\d{2}\s+עלה\s*'+rank+r'\s+לב\s*'+rank+r'\s+יהלום\s*'+rank+r'\s+ת[י]?לתן\s*'+rank+r'(?=\s|$)'
+              found=set(re.findall(pattern,plain))
+              if len(found)!=1: raise ValueError('Missing or ambiguous four-suit result header')
+              draw,date,clock,spade,heart,diamond,club=found.pop()
+              stamp=datetime.strptime(date+' '+clock,'%d.%m.%Y %H:%M').replace(tzinfo=TZ)
+              code=sum(RANKS.index(card)<<(3*i) for i,card in enumerate((club,diamond,heart,spade)))
+              day=(stamp.date()-datetime(1970,1,1).date()).days
+              return [day,int(draw),code,clock],stamp
+          fixture='מספר 54117 מתאריך 21.12.2026 09:00:00 עלה 7 לב Q יהלום J תילתן 10'
+          assert parse(fixture)[0]==[20808,54117,355,'09:00']
+          with urllib.request.urlopen(URL,timeout=25) as response:
+              raw=response.read(2500001)
+              if len(raw)>2500000: raise ValueError('Source response unexpectedly large')
+              row,stamp=parse(raw.decode('utf-8','strict'))
+          now=datetime.now(TZ)
+          if stamp>now: raise ValueError('Future result')
+          if os.environ.get('GITHUB_EVENT_NAME')=='schedule':
+              expected=[]
+              for delta in (0,1,2):
+                  d=now.date()-timedelta(days=delta)
+                  slots=['10:00','12:00','14:00'] if d.weekday()==4 else ['21:30','23:30'] if d.weekday()==5 else ['09:00','11:00','13:00','15:00','17:00','19:00','21:00']
+                  for slot in slots:
+                      t=datetime.fromisoformat(d.isoformat()+'T'+slot).replace(tzinfo=TZ)
+                      if t+timedelta(minutes=20)<=now: expected.append(t)
+              if expected and stamp<max(expected): raise ValueError('Source has not published the latest scheduled result yet')
+          baseline=json.loads(Path('chance_latest.json').read_text(encoding='utf-8'))
+          if baseline.get('schema')!=1: raise ValueError('Unexpected official snapshot schema')
+          official={r[1]:r for r in baseline['rows']}
+          archive=official.get(row[1])
+          if archive and (archive[:3]!=row[:3] or archive[3] and archive[3]!=row[3]): raise ValueError('Result disagrees with existing archive')
+          path=Path('chance_chancestats.json')
+          data=json.loads(path.read_text(encoding='utf-8')) if path.exists() else {'schema':1,'source':URL,'observations':[]}
+          if data.get('schema')!=1 or data.get('source')!=URL or not isinstance(data.get('observations'),list): raise ValueError('Unexpected observation file')
+          entries=data['observations']
+          if entries and row[1]<entries[-1]['row'][1]: raise ValueError('Source went backwards')
+          previous=next((x for x in entries if x['row'][1]==row[1]),None)
+          if previous:
+              if previous['row']!=row: raise ValueError('Source changed a previously recorded result')
+              print('Already recorded:',row)
+          else:
+              if entries and row[1]!=entries[-1]['row'][1]+1: print('WARNING: missing intermediate draws; no rows guessed')
+              entries.append({'row':row,'observedAt':datetime.now(timezone.utc).isoformat(),'matchedArchive':bool(archive)})
+              path.write_text(json.dumps(data,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+              print('Recorded:',row,'matched existing archive:',bool(archive))
+          PY
+      - name: Save only public observations
+        run: |
+          git add -- chance_chancestats.json
+          if git diff --cached --quiet; then echo 'No new observation'; exit 0; fi
+          git config user.name 'chance-collector[bot]'
+          git config user.email 'chance-collector[bot]@users.noreply.github.com'
+          git commit -m 'Record public ChanceStats observation'
+          git push origin HEAD:main
