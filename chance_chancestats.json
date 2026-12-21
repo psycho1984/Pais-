@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "source": "https://chancestats.co.il/",
+  "observations": [
+    {
+      "row": [
+        20808,
+        54117,
+        355,
+        "09:00"
+      ],
+      "observedAt": "2026-12-21T08:08:55.401686+00:00",
+      "matchedArchive": true
+    }
+  ]
+}
