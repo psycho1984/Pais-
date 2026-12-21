@@ -11,40 +11,65 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Test public Pais archive
+      - name: Compare public alternate result sources
         shell: bash
         run: |
-          curl --fail --silent --show-error --location --max-time 35 'https://www.pais.co.il/chance/archive.aspx' -o /tmp/chance.html
           python3 - <<'PY'
-          import json, re, sys
+          import re, subprocess, sys
+          from concurrent.futures import ThreadPoolExecutor
           from datetime import datetime
-          from pathlib import Path
+          from html.parser import HTMLParser
           from zoneinfo import ZoneInfo
-          html = Path('/tmp/chance.html').read_text(encoding='utf-8')
-          events = {}
-          for raw in re.findall(r'<script\b[^>]*type=["\']application/ld\+json["\'][^>]*>([\s\S]*?)</script>', html, re.I):
+
+          URLS = {
+              'paisresults': 'https://www.paisresults.co.il/index.php?t=chance',
+              'lottery-reminder': 'https://israel.lottery-reminder.com/israel-chance',
+          }
+          R = r'(7|8|9|10|J|Q|K|A)'
+          class Text(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=True)
+                  self.skip = 0
+                  self.parts = []
+              def handle_starttag(self, tag, attrs):
+                  if tag in ('script','style','template'): self.skip += 1
+              def handle_endtag(self, tag):
+                  if tag in ('script','style','template'): self.skip = max(0,self.skip-1)
+              def handle_data(self, data):
+                  if not self.skip: self.parts.append(data)
+          def read(name,url):
               try:
-                  data = json.loads(raw)
-              except ValueError:
-                  continue
-              items = data if isinstance(data, list) else data.get('@graph', [data]) if isinstance(data, dict) else []
-              for item in items:
-                  if not isinstance(item, dict) or item.get('@type') != 'Event' or not str(item.get('identifier', '')).isdigit():
-                      continue
-                  for prop in item.get('additionalProperty', []):
-                      if not isinstance(prop, dict) or prop.get('name') != 'קלפים זוכים':
-                          continue
-                      cards = re.findall(r'\[(עלה|לב|יהלום|תלתן)\s+(7|8|9|10|J|Q|K|A)\]', str(prop.get('value', '')))
-                      if len(cards) != 4 or len(dict(cards)) != 4:
-                          continue
-                      date = datetime.fromisoformat(item['startDate'])
-                      if date.tzinfo is None:
-                          continue
-                      events[int(item['identifier'])] = (date.isoformat(), dict(cards))
-          if not events:
-              sys.exit('No valid published draw metadata')
-          latest = max(events)
-          print('CHECKED:', datetime.now(ZoneInfo('Asia/Jerusalem')).isoformat())
-          print('LATEST:', latest, events[latest])
-          print('COUNT:', len(events))
+                  res = subprocess.run(['curl','--fail','--silent','--show-error','--location','--max-time','25',url],capture_output=True,check=True)
+                  page = Text(); page.feed(res.stdout.decode('utf-8'))
+                  plain = re.sub(r'\s+', ' ', ' '.join(page.parts).replace('\ufe0f','').replace('\u200f','').replace('\u200e',''))
+                  rows = {}
+                  if name == 'paisresults':
+                      pat = r'בהגרלה מספר\s*:\s*(\d+)\s*מתאריך\s*:\s*(\d{1,2}/\d{1,2}/\d{4})\s+(\d{1,2}:\d{2})\s*עלו בגורל הקלפים\s*:\s*♣\s*♦\s*♥\s*♠\s*' + r'\s+'.join([R]*4) + r'(?!\w)'
+                      found = re.findall(pat,plain)
+                  else:
+                      pat = r'(\d{1,2}/\d{1,2}/\d{2,4})\s+(\d{1,2}:\d{2})\s+הגרלה\s+(\d+)\s*♣\s*'+R+r'\s*♦\s*'+R+r'\s*♥\s*'+R+r'\s*♠\s*'+R+r'(?!\w)'
+                      found = [(n,d,t,*c) for d,t,n,*c in re.findall(pat,plain)]
+                  for n,d,t,*cards in found:
+                      date = datetime.strptime(d+' '+t, '%d/%m/%Y %H:%M' if len(d.split('/')[-1])==4 else '%d/%m/%y %H:%M')
+                      row = (date.isoformat(timespec='minutes'), ''.join(cards))
+                      if int(n) in rows and rows[int(n)] != row: raise ValueError('conflicting duplicate')
+                      rows[int(n)] = row
+                  print(name, 'HTTP OK, parsed',len(rows),'rows',flush=True)
+                  if rows:
+                      print(name,'LATEST',max(rows),rows[max(rows)],'RECENT',sorted(rows.items())[-8:],flush=True)
+                  else:
+                      print(name,'no valid result rows; inspect format separately',flush=True)
+                  return rows
+              except (subprocess.CalledProcessError, UnicodeError, ValueError) as e:
+                  print(name,'FAILED',e.stderr.decode('utf-8','replace').strip() if isinstance(e,subprocess.CalledProcessError) else str(e),flush=True)
+                  return {}
+          with ThreadPoolExecutor(max_workers=2) as pool:
+              results = dict(zip(URLS,pool.map(lambda kv:read(*kv),URLS.items())))
+          a,b=results.values()
+          common=set(a)&set(b)
+          conflicts=sorted(k for k in common if a[k]!=b[k])
+          print('Checked',datetime.now(ZoneInfo('Asia/Jerusalem')).isoformat(),'matching',len(common)-len(conflicts),'conflicts',conflicts)
+          if not common or conflicts:
+              sys.exit('Cross-source validation not established')
+          print('Latest corroborated draw',max(common),a[max(common)])
           PY
