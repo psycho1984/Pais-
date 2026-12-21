@@ -1,0 +1,50 @@
+name: CHANCE source test
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/chance-test.yml'
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Test public Pais archive
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --location --max-time 35 'https://www.pais.co.il/chance/archive.aspx' -o /tmp/chance.html
+          python3 - <<'PY'
+          import json, re, sys
+          from datetime import datetime
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+          html = Path('/tmp/chance.html').read_text(encoding='utf-8')
+          events = {}
+          for raw in re.findall(r'<script\b[^>]*type=["\']application/ld\+json["\'][^>]*>([\s\S]*?)</script>', html, re.I):
+              try:
+                  data = json.loads(raw)
+              except ValueError:
+                  continue
+              items = data if isinstance(data, list) else data.get('@graph', [data]) if isinstance(data, dict) else []
+              for item in items:
+                  if not isinstance(item, dict) or item.get('@type') != 'Event' or not str(item.get('identifier', '')).isdigit():
+                      continue
+                  for prop in item.get('additionalProperty', []):
+                      if not isinstance(prop, dict) or prop.get('name') != 'קלפים זוכים':
+                          continue
+                      cards = re.findall(r'\[(עלה|לב|יהלום|תלתן)\s+(7|8|9|10|J|Q|K|A)\]', str(prop.get('value', '')))
+                      if len(cards) != 4 or len(dict(cards)) != 4:
+                          continue
+                      date = datetime.fromisoformat(item['startDate'])
+                      if date.tzinfo is None:
+                          continue
+                      events[int(item['identifier'])] = (date.isoformat(), dict(cards))
+          if not events:
+              sys.exit('No valid published draw metadata')
+          latest = max(events)
+          print('CHECKED:', datetime.now(ZoneInfo('Asia/Jerusalem')).isoformat())
+          print('LATEST:', latest, events[latest])
+          print('COUNT:', len(events))
+          PY
